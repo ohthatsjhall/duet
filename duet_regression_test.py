@@ -6,7 +6,9 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SUPERVISOR = Path(os.environ.get('DUET_UNDER_TEST', Path(__file__).with_name('duet.ts'))).resolve()
 BUN = shutil.which('bun')
@@ -30,6 +32,11 @@ if 'SANDBOX PROBE' in prompt:
     if scenario != 'sandbox-blocked':
         subprocess.run(['sh', re.search(r'sh (\S+probe\.sh)', prompt).group(1)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     reply({'status':'completed','summary':'probe','commits':[],'checks_run':[],'decision_requests':[],'deviations':[]})
+    sys.exit(0)
+if 'You are the FLAGS REVIEWER' in prompt:
+    with log.open('a') as f:
+        f.write(json.dumps({'review':False,'final':True,'simplify':False,'flags':True,'prompt':prompt,'args':sys.argv,'secret':False,'bg_disabled':False,'api_keys':[]})+'\n')
+    reply({'summary':'Fixture flags summary','calls':[{'title':'Check the auto-accepted copy choice','why':'fixture','where':'D-01'}],'contradictions':[],'live_only':['Run the smoke against testnet']})
     sys.exit(0)
 if scenario == 'usage-limit' and not review and p(sys.argv[0]).name == 'codex':
     hits = log.with_name('limit-hits'); n = int(hits.read_text()) if hits.exists() else 0
@@ -86,6 +93,10 @@ else:
         result['status']='blocked'
         result['summary']='Sandbox refused to commit or bind ports'
         result['deviations']=['git could not create index.lock']
+    if scenario in ('autopilot-decision','autopilot-hard') and not final and p.cwd().name == '01' and 'DECISIONS ANSWERED BY THE OWNER' not in prompt:
+        result['status']='blocked'
+        result['summary']='Two reversible product choices'
+        result['decision_requests']=[{'id':'D','title':'Choose the empty-state copy','question':'Which empty-state copy ships?','options':['A','B'],'recommendation':'A','blocks_ticket':True,'boundary':'money' if scenario=='autopilot-hard' else 'product'}]
     if scenario == 'owner-decision' and not final:
         result['status']='blocked'
         result['summary']='No safe reversible choice exists'
@@ -122,7 +133,27 @@ if args[0] == 'api':
     data = json.loads(open(os.environ['DUET_TEST_GH']).read()).get(path, [])
     print(json.dumps([data] if '--slurp' in args else data)); sys.exit(0)
 if args[:2] == ['pr', 'create']: print('https://github.com/acme/widgets/pull/9')
+if args[:2] == ['issue', 'create']: print('https://github.com/acme/widgets/issues/77')
 '''
+
+class FakeJev:
+    """TypeSafe's Jev endpoint: every owner question gets `owner`, every severity question `blocks`."""
+    def __init__(self, owner=0.0, blocks=0.0, status=200):
+        jev = self; self.requests = []
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                jev.requests.append(body)
+                if status != 200:
+                    self.send_response(status); self.end_headers(); self.wfile.write(b'unavailable'); return
+                answers = {k: {'type':'noul','noul': owner if k == 'owner' else blocks} for k in body['questions']}
+                data = json.dumps({'answers':answers,'model':body['model']}).encode()
+                self.send_response(200); self.send_header('Content-Type','application/json'); self.end_headers(); self.wfile.write(data)
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f'http://127.0.0.1:{self.server.server_address[1]}/v1/systemone'
+
 
 def gh_issue(number, title, body='', state='open'):
     return {'number':number, 'title':title, 'body':body, 'state':state}
@@ -173,10 +204,10 @@ class DuetCliTests(unittest.TestCase):
         self.last_output = result.stdout+'\n'+result.stderr
         return result
 
-    def start(self,scenario='',builder='codex',**config):
+    def start(self,scenario='',builder='codex',flags=(),timeout=12,**config):
         self.env['DUET_TEST_SCENARIO']=scenario
         (self.repo/'.duet.json').write_text(json.dumps({'check':'true','parallel':1,**config}))
-        result=self.cli('start','--spec',str(self.spec),'--builder',builder)
+        result=self.cli('start','--spec',str(self.spec),'--builder',builder,*flags,timeout=timeout)
         runs=list((self.home/'runs').glob('*/state.json'))
         self.assertEqual(len(runs),1,self.last_output)
         self.run_path=runs[0].parent
@@ -681,6 +712,108 @@ class DuetCliTests(unittest.TestCase):
         self.state=json.loads((self.run_path/'state.json').read_text())
         self.assertEqual(self.state['phase'],'stopped')
         self.assertIn('not resuming automatically',self.state['stopReason'])
+
+    # ── autopilot ──
+
+    def jev(self, **kwargs):
+        fake = FakeJev(**kwargs)
+        self.addCleanup(fake.server.shutdown)
+        self.env['TYPESAFE_API_KEY'] = 'test-key'; self.env['DUET_JEV_URL'] = fake.url
+        return fake
+
+    def second_ticket(self):
+        (self.feature/'issues/02-other.md').write_text('# 02: Independent work\n\n**Blocked by:** None\n\n**Status:** ready-for-agent\n\n- [ ] behavior.txt contains implemented.\n')
+
+    def test_autopilot_auto_accepts_a_low_jev_decision_and_keeps_going(self):
+        self.jev(owner=0.1)
+        (self.home/'config.json').write_text(json.dumps({'autopilot':True}))
+        self.start('autopilot-decision', timeout=30)
+        self.assertEqual(self.state['phase'],'done',self.last_output)
+        d=self.state['decisions']['D-01']
+        self.assertTrue(d['autoAccepted']); self.assertEqual(d['answer'],'A'); self.assertEqual(d['jev'],0.1)
+        self.assertIn('auto-accepted',(self.run_path/'decisions/D-01.md').read_text())
+        rebuild=[r['prompt'] for r in self.records() if not r['review'] and 'DECISIONS ANSWERED BY THE OWNER' in r['prompt']]
+        self.assertEqual(len(rebuild),1,self.last_output)
+        self.assertIn('D-01 Choose the empty-state copy: A (your recommendation, auto-accepted under autopilot)',rebuild[0])
+        flags=(self.run_path/'flags.md').read_text()
+        self.assertIn('D-01 (ticket 01) Choose the empty-state copy — Jev 10% likely',flags)
+
+    def test_autopilot_stops_only_that_ticket_when_jev_rates_it_an_owner_call(self):
+        self.jev(owner=0.6); self.second_ticket()
+        self.start('autopilot-decision',flags=('--autopilot',),timeout=30)
+        self.assertEqual(self.state['phase'],'stopped',self.last_output)
+        self.assertEqual(self.state['tickets']['01']['status'],'needs_decision')
+        self.assertEqual(self.state['tickets']['02']['status'],'merged','other tickets must continue')
+        d=self.state['decisions']['D-01']
+        self.assertNotIn('answer',d)
+        self.assertIn('Jev rates it 60% likely an owner decision',d['autopilotStop'])
+        self.assertIn('Autopilot stopped this ticket',(self.run_path/'decisions/D-01.md').read_text())
+
+    def test_autopilot_hard_stop_categories_stop_whatever_jev_says(self):
+        self.jev(owner=0.01)
+        self.start('autopilot-hard',flags=('--autopilot',),timeout=30)
+        self.assertEqual(self.state['tickets']['01']['status'],'needs_decision',self.last_output)
+        d=self.state['decisions']['D-01']
+        self.assertNotIn('answer',d)
+        self.assertTrue(d['autopilotStop'].startswith('hard stop: it would spend real money'),d)
+
+    def test_autopilot_never_auto_accepts_without_a_jev_score(self):
+        for setup in ('no key','error'):
+            if setup == 'error': self.jev(status=503)
+            self.start('autopilot-decision',flags=('--autopilot',),timeout=30)
+            self.assertEqual(self.state['tickets']['01']['status'],'needs_decision',self.last_output)
+            d=self.state['decisions']['D-01']
+            self.assertNotIn('answer',d)
+            self.assertIn('Jev is unavailable',d['autopilotStop'])
+            shutil.rmtree(self.home/'runs'); self.calls.unlink()
+
+    def test_autopilot_fixes_jev_disputed_notes_and_publishes_an_unresolved_final_gate(self):
+        jev=self.jev(blocks=0.95)
+        self.start('medium',flags=('--autopilot',),timeout=60)
+        self.assertEqual(self.state['phase'],'done',self.last_output)
+        self.assertTrue(self.state['finalUnresolved'])
+        fixes=[r['prompt'] for r in self.records() if not r['review'] and 'FIX ONLY THESE (1)' in r['prompt']]
+        self.assertTrue(fixes,'a disputed medium must go back to the builder')
+        self.assertIn('"id": "F1"',fixes[0].split('FIX ONLY THESE')[1].split('DO NOT FIX')[0])
+        flags=(self.run_path/'flags.md').read_text()
+        self.assertIn('The final review did not converge',flags)
+        self.assertIn('F1 [medium] `behavior.txt` — Jev 95%',flags)
+        self.assertTrue(all(r['model']=='jev-1.13.0' for r in jev.requests))
+
+    def test_autopilot_files_deferred_notes_and_writes_the_flags_report(self):
+        self.jev(owner=0.1, blocks=0.0)
+        self.github_spec([gh_issue(3,'Implement behavior','- [ ] behavior.txt contains implemented.')],{})
+        self.env['DUET_TEST_SCENARIO']='medium'
+        (self.repo/'.duet.json').write_text(json.dumps({'check':'true','parallel':1,'pauseBeforeFinal':True}))
+        self.cli('start','--spec','#2','--builder','codex','--autopilot',timeout=60)
+        run_path=next((self.home/'runs').glob('*/state.json')).parent
+        state=json.loads((run_path/'state.json').read_text())
+        self.assertEqual(state['phase'],'done','pauseBeforeFinal is off under autopilot: '+self.last_output)
+        self.assertFalse(state.get('finalUnresolved'))
+        created=[c for c in self.gh_records() if c[:2]==['issue','create']]
+        self.assertEqual([c[c.index('--title')+1] for c in created],['Hardening backlog: 03 Implement behavior — 1 review finding','Hardening backlog: whole branch — 1 review finding'])
+        self.assertIn('- [ ] **F1** [medium] `behavior.txt`',created[0][created[0].index('--body')+1])
+        flags_calls=[r for r in self.records() if r.get('flags')]
+        self.assertEqual(len(flags_calls),1)
+        self.assertIn('DEFERRED MEDIUM/LOW FINDINGS',flags_calls[0]['prompt'])
+        flags=(run_path/'flags.md').read_text()
+        for section in ('Fixture flags summary','1. **Check the auto-accepted copy choice** (D-01)','- Run the smoke against testnet','https://github.com/acme/widgets/issues/77'):
+            self.assertIn(section,flags)
+
+    def test_jev_replay_scores_the_decision_gate_against_owner_answers(self):
+        self.jev(owner=0.1)
+        run=self.home/'runs/2026-10-01-past-0001'; run.mkdir(parents=True)
+        dec=lambda i,rec,ans: {'id':f'D-0{i}','ticket':'01','title':f'Choice {i}','question':'?','options':['A','B'],'recommendation':rec,'answer':ans}
+        decisions={'D-01':dec(1,'Use A','yes'),'D-02':dec(2,'Use A','Use A, as recommended'),'D-03':dec(3,'Use A','No: use B, A breaks the API'),
+                   'D-04':{**dec(4,'Use A','Use A'),'autoAccepted':True}}
+        (run/'state.json').write_text(json.dumps({'id':run.name,'phase':'done','decisions':decisions}))
+        (run/'events.jsonl').write_text('')
+        out=subprocess.run([BUN,str(SUPERVISOR.with_name('jev-replay.ts')),'--decisions'],env={**self.env,'DUET_UNDER_TEST':str(SUPERVISOR)},text=True,capture_output=True,timeout=60)
+        self.assertEqual(out.returncode,0,out.stderr)
+        self.assertIn('3 owner-answered requests with a Jev score; 3 had a recommendation',out.stdout)
+        self.assertIn('@0.3 (current): auto-accepts 3 (owner overrode 1), stops 0',out.stdout)
+        self.assertIn('2026-10-01-past-0001/D-03 jev=0.10 "Choice 3"',out.stdout)
+        self.assertIn('@0.1: auto-accepts 0 (owner overrode 0), stops 3 (owner just took the recommendation on 2); agrees with the owner on 1/3',out.stdout)
 
 if __name__=='__main__':
     unittest.main(verbosity=2)

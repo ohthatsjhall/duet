@@ -115,6 +115,37 @@ comments. Nothing else changes: no verdict moves, no round is added. Measured on
 291 labelled findings, Jev never under-rated a high and above 0.8 flagged no lows,
 so a dispute means "look again", never "this was fine". Without a key it is off.
 
+## Autopilot
+
+`duet start --autopilot` (or `"autopilot": true` in `config.json`; `duet resume <id> --autopilot` switches a
+stopped run on) makes Jev the gate instead of a recorder, so a run keeps going on recommendations and the
+owner reviews once, at the end. It needs `TYPESAFE_API_KEY`.
+
+- **Decisions.** A builder tags each request with a `DECISION_BOUNDARY` category. Below Jev's owner threshold
+  (0.3) the builder's recommendation is auto-accepted, recorded in `decisions/D-NN.md` as auto-accepted with
+  Jev's score, and the ticket rebuilds with it as a binding answer. At or above it, only that ticket and what
+  it blocks stop. A hard-stop category (`contract`: contradicts an ADR or the spec; `data`; `security`
+  (incl. compliance); `money` (incl. mainnet); `credentials`), an untagged request, no recommendation, no Jev
+  score (no key, an error, a timeout) or a fourth request on one ticket always stops it.
+  The 0.3 threshold is not yet calibrated for auto-accept; see `jev-replay.ts --decisions`.
+- **Findings.** Critical/high are fixed in the loop as always. A medium/low Jev rates above
+  `jevDisputeThreshold` is marked blocking and fixed in the loop too. Every other medium/low is deferred: filed
+  as `Hardening backlog: <area>` (medium) or `Polish: <area>` (low) issues when the spec is a GitHub issue,
+  otherwise listed in `flags.md`. Ticket review policy is `carry-to-final`.
+- **Final gate.** `pauseBeforeFinal` is off. A final review that does not converge (or a final fix the builder
+  cannot make from the worktree) publishes the green branch with its open findings, ranked by Jev, at the top
+  of `flags.md`. A red check still stops.
+- **flags.md.** After the final review a fresh read-only session (the reviewer's CLI, new session) reads the
+  auto-accepted decisions, carried, deferred and disputed findings and the whole-branch diff, and the
+  supervisor writes `runs/<id>/flags.md`: unresolved final findings, auto-accepted decisions (least confident
+  first), ranked calls to look at, Jev disputes, contradictions with the spec or an ADR, what only a live run
+  can prove, and the backlog. That is the one thing to review.
+
+Evidence and calibration, read-only over `runs/`:
+
+    bun ~/.duet/jev-replay.ts --stops        # every stop by cause, and how often answers took the recommendation
+    bun ~/.duet/jev-replay.ts --decisions    # autopilot's gate replayed over owner-answered requests, per threshold
+
 Without `check`, duet detects one from the repo (Package.swift, bun.lock,
 package.json, Cargo.toml, go.mod, pyproject.toml, Gemfile).
 
@@ -206,7 +237,8 @@ preserve that state explicitly rather than deleting around the guard.
 - A builder that stops with no alternatives to choose between hit its environment, not a product
   question: the ticket fails with its diagnostics (fix the setup, `duet resume <id> --retry-failed`)
   rather than raising a decision with no options. With a Jev key, each real decision is annotated
-  with Jev's probability that it is genuinely the owner's call; recorded only.
+  with Jev's probability that it is genuinely the owner's call; recorded only, except under autopilot,
+  where it is the gate (see Autopilot).
 - An agent call that fails as a process (crash, API error, unparseable output) is retried twice,
   60s apart, before it costs a ticket; a ticket build retry is told to continue its partial work.
   Timeouts are not retried. `DUET_RETRY_DELAY_SECONDS` overrides the delay.
@@ -246,7 +278,9 @@ The tests cover advisory and strict ticket review policies, carried-finding reco
 the blocking final gate, genuine owner decisions, retry limits, independent review instructions,
 commit/verification integrity, failed final passes, resume behavior, explicit model plans,
 the sandbox probe and baseline gate, setup failures versus decisions, call retries, interrupt recovery,
-successful completion with both agent adapters, and guarded teardown.
+successful completion with both agent adapters, guarded teardown, and autopilot (auto-accept, a Jev stop,
+the hard-stop backstop, the no-Jev fallback, disputed notes fixed in the loop, backlog filing, flags.md and the
+calibration replay) against a local fake Jev (`DUET_JEV_URL`).
 
 A run in `stopped` state has paused its own automation. It does not stop application
 servers or unrelated sessions. Inspect the recorded reason, address it, then

@@ -3,6 +3,8 @@
 // each answer with what the round-1 reviewer actually decided. Read-only on runs and
 // repos; results go to ~/.duet/jev-replay/. Usage:
 //   bun ~/.duet/jev-replay.ts [--dry] [run-id-substring ...]
+//   bun ~/.duet/jev-replay.ts --stops [run-id-substring ...]       every stop, by cause (no key needed)
+//   bun ~/.duet/jev-replay.ts --decisions [run-id-substring ...]   autopilot's decision gate vs the owner's answers
 import { readFileSync, existsSync, readdirSync, mkdirSync, writeFileSync } from "fs";
 import { join } from "path";
 
@@ -21,6 +23,91 @@ if (existsSync(envPath)) for (const line of readFileSync(envPath, "utf8").split(
   if (m && !process.env[m[1]]) process.env[m[1]] = m[2].replace(/^["']|["']$/g, "");
 }
 const KEY = process.env.TYPESAFE_API_KEY;
+
+// ---- runs, read-only ----
+type RunState = { id: string; phase: string; stopReason?: string; decisions?: Record<string, { id: string; ticket: string; title: string; question: string; options: string[]; recommendation: string; answer?: string; autoAccepted?: boolean; boundary?: string }> };
+const runIds = () => readdirSync(join(DUET, "runs")).sort().filter(rid => existsSync(join(DUET, "runs", rid, "state.json")) && (!only.length || only.some(o => rid.includes(o))));
+const stateOf = (rid: string): RunState => JSON.parse(readFileSync(join(DUET, "runs", rid, "state.json"), "utf8"));
+
+// Did the owner just take the recommendation? Exact or contained text, or a plain yes.
+function ownerAccepted(d: { recommendation: string; answer?: string }): boolean | undefined {
+  const norm = (x = "") => x.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  const a = norm(d.answer), r = norm(d.recommendation);
+  if (!r || !a) return undefined;
+  return a === r || a.includes(r) || /^(yes|y|ok|okay|accept(ed)?|agree(d)?|approve(d)?|go with (it|that|the recommendation)|as recommended|recommended|do it|ship it|sounds good|fine)\b/.test(a);
+}
+
+// ---- --stops: every point a run stopped, classified by what was logged just before it ----
+if (process.argv.includes("--stops")) {
+  const cause = (m: string) =>
+    /DECISION NEEDED|need a decision/.test(m) ? "decision request (needs_decision)" :
+    /paused before the final phase/.test(m) ? "pauseBeforeFinal" :
+    /final: review (REVISE|BLOCKED)|final review (REVISE|BLOCKED)|exhausted/.test(m) ? "final review did not converge" :
+    /did not complete|blocked; autopilot/.test(m) ? "final fix/simplify blocked" :
+    /FAILED|failed:/.test(m) ? "failed ticket" :
+    /stopped by the owner/.test(m) ? "owner Ctrl-C" :
+    /interrupted by SIG|supervisor crashed|SIGTERM/.test(m) ? "interrupted (SIGTERM, crash)" :
+    "no reason logged";
+  const counts = new Map<string, number>(); const bump = (k: string, n = 1) => counts.set(k, (counts.get(k) ?? 0) + n);
+  const notes = new Map<string, number>(); const note = (k: string, n = 1) => notes.set(k, (notes.get(k) ?? 0) + n);
+  let decisions = 0, answered = 0, matched = 0, noRec = 0;
+  for (const rid of runIds()) {
+    const st = stateOf(rid);
+    const ev = readFileSync(join(DUET, "runs", rid, "events.jsonl"), "utf8").split("\n").filter(Boolean).map(l => { try { return String(JSON.parse(l).msg ?? ""); } catch { return ""; } });
+    let seg: string[] = [];
+    for (const m of ev) {
+      if (/^resumed run|^recover: resuming/.test(m)) { const last = seg.filter(x => x && !/stopped leftover/.test(x)).slice(-2).join(" | "); bump(cause(last)); seg = []; continue; }
+      seg.push(m);
+      if (/carried to final gate/.test(m)) note("ticket review carried to the final gate (no stop)");
+      if (/jev disputes/.test(m)) note("Jev severity dispute");
+      if (/AUTO-ACCEPTED/.test(m)) note("decision auto-accepted (autopilot)");
+      if (/ACCEPTED by the owner|owner carried|DROPPED by the owner/.test(m)) note("owner accept/carry/drop command");
+    }
+    if (st.phase === "stopped") bump(cause(st.stopReason ?? ""));
+    for (const d of Object.values(st.decisions ?? {})) {
+      decisions++; if (d.autoAccepted || !d.answer) continue; answered++;
+      const ok = ownerAccepted(d); if (ok === undefined) noRec++; else if (ok) matched++;
+    }
+  }
+  console.log(`${runIds().length} runs in ${join(DUET, "runs")}\n\nstops (each one needed a resume):`);
+  for (const [k, n] of [...counts].sort((a, b) => b[1] - a[1])) console.log(`  ${String(n).padStart(4)}  ${k}`);
+  console.log(`  ${String([...counts.values()].reduce((a, b) => a + b, 0)).padStart(4)}  total\n\nrecorded, no stop:`);
+  for (const [k, n] of [...notes].sort((a, b) => b[1] - a[1])) console.log(`  ${String(n).padStart(4)}  ${k}`);
+  console.log(`\ndecision requests: ${decisions}; owner-answered: ${answered}; answer took the recommendation: ${matched}; no recommendation to compare: ${noRec}`);
+  process.exit(0);
+}
+
+// ---- --decisions: replay autopilot's gate over every owner-answered request ----
+if (process.argv.includes("--decisions")) {
+  if (!KEY) { console.error(`TYPESAFE_API_KEY not set. Put it in ${envPath}`); process.exit(2); }
+  const supervisor = process.env.DUET_UNDER_TEST ?? join(DUET, "duet.ts");
+  const thresholds = [0.1, 0.2, 0.3, 0.4, 0.5, 0.7];
+  const rows: { where: string; title: string; jev: number; accepted: boolean | undefined; answer: string; recommendation: string; boundary?: string }[] = [];
+  for (const rid of runIds()) for (const d of Object.values(stateOf(rid).decisions ?? {})) {
+    if (d.autoAccepted || !d.answer) continue;   // autopilot's own answers are not evidence about the owner
+    const p = Bun.spawnSync(["bun", supervisor, "jev-owner"], { stdin: Buffer.from(JSON.stringify(d)), stdout: "pipe", stderr: "pipe", env: { ...process.env, DUET_HOME: DUET } });
+    const jev = JSON.parse(p.stdout.toString().trim().split("\n").pop() || "{}").jev;
+    if (typeof jev !== "number") { console.error(`${rid}/${d.id}: no Jev score (${p.stderr.toString().slice(0, 200)})`); continue; }
+    rows.push({ where: `${rid}/${d.id}`, title: d.title, jev, accepted: ownerAccepted(d), answer: d.answer, recommendation: d.recommendation, boundary: d.boundary });
+    console.log(`${rid}/${d.id}  jev=${jev.toFixed(2)}  owner ${ownerAccepted(d) === undefined ? "had no recommendation to take" : ownerAccepted(d) ? "took the recommendation" : "overrode it"}  — ${d.title}`);
+  }
+  // Past requests carry no boundary category, so the hard-stop backstop cannot be replayed: these are upper bounds on auto-accepts.
+  const rated = rows.filter(r => r.accepted !== undefined);
+  console.log(`\n${rows.length} owner-answered requests with a Jev score; ${rated.length} had a recommendation to compare (requests without one always stop).`);
+  for (const th of thresholds) {
+    const auto = rated.filter(r => r.jev < th), stop = rated.filter(r => r.jev >= th);
+    const good = auto.filter(r => r.accepted).length + stop.filter(r => !r.accepted).length;
+    console.log(`  @${th.toFixed(1)}${th === 0.3 ? " (current)" : ""}: auto-accepts ${auto.length} (owner overrode ${auto.filter(r => !r.accepted).length}), stops ${stop.length} (owner just took the recommendation on ${stop.filter(r => r.accepted).length}); agrees with the owner on ${good}/${rated.length}`);
+  }
+  const bad = rated.filter(r => !r.accepted).sort((a, b) => a.jev - b.jev);
+  console.log(`\nwould auto-accept something the owner overrode:`);
+  for (const th of thresholds) for (const r of bad.filter(r => r.jev < th && r.jev >= (thresholds[thresholds.indexOf(th) - 1] ?? 0))) console.log(`  below ${th.toFixed(1)}: ${r.where} jev=${r.jev.toFixed(2)} "${r.title}" — recommended "${r.recommendation}", owner answered "${r.answer.slice(0, 160)}"`);
+  if (!bad.some(r => r.jev < thresholds.at(-1)!)) console.log("  none");
+  mkdirSync(OUT, { recursive: true });
+  writeFileSync(join(OUT, "decisions.json"), JSON.stringify(rows, null, 2));
+  process.exit(0);
+}
+
 if (!KEY && !DRY) { console.error(`TYPESAFE_API_KEY not set. Put it in ${envPath}`); process.exit(2); }
 
 // ---- the battery. Every noul is phrased so TRUE = something is wrong (escalate). ----
