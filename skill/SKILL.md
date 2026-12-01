@@ -5,7 +5,7 @@ argument-hint: "<spec.md | #N | owner/repo#N> [--builder claude|codex] [--parall
 disable-model-invocation: true
 ---
 
-`duet` is a supervisor script, not a conversation. It runs every ticket through build → verify → independent review → merge, then reconciles carried findings and runs final simplify → verify → whole-branch review. Per-ticket review is advisory after its automatic repair budget; the final whole-branch review is the blocking quality gate. Duet asks the owner only when no safe reversible choice exists; exhausted mechanical failures stop with diagnostics rather than pretending to be product decisions.
+`duet` is a supervisor script, not a conversation. It runs every ticket through build → verify → independent review → merge, then reconciles carried findings and runs a fresh-eyes condense by the non-builder → migration squash → verify → whole-branch review. After every green fix round the non-builder trims the branch; a trim or condense is kept only if the check (and the optional Fallow audit) stays green and the branch got smaller. Branch size (net added lines) is logged after each merge and final fix and shown in `duet status`. Reviews score a `lean` axis, rate rare races as medium at most, and re-reviews check only the fix; the final gate stops early if blocking findings stop decreasing. Per-ticket review is advisory after its automatic repair budget; the final whole-branch review is the blocking quality gate. Duet asks the owner only when no safe reversible choice exists; exhausted mechanical failures stop with diagnostics rather than pretending to be product decisions.
 
 Roles are fixed per run and alternate between runs. Whoever builds never grades.
 

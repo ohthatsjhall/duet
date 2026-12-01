@@ -56,7 +56,10 @@ interface RepoConfig {
   artifacts?: string[];       // worktree-relative paths to keep when a ticket's worktree is removed: screenshots, reports
   worktreeFiles?: string[];   // gitignored files copied from the main checkout into every worktree: the local env an app needs to boot for browser verification
   jevDisputeThreshold?: number; // Jev `blocks` probability above which a medium/low finding is recorded as disputed (default 0.8); needs TYPESAFE_API_KEY
-  pauseBeforeFinal?: boolean; // stop after the last ticket merges, before reconcile/simplify/final review
+  pauseBeforeFinal?: boolean; // stop after the last ticket merges, before reconcile/condense/final review
+  fallow?: boolean | string;  // Fallow audit after every green check: true = FALLOW_VERSION, a string = that version
+  sizeExclude?: string[];     // globs or path prefixes left out of the branch size (default: lockfiles)
+  squashMigrations?: { paths: string[]; command: string }; // squash the branch's new migrations into one before the final review; {slug} = spec slug
 }
 
 interface GlobalConfig {
@@ -183,8 +186,15 @@ interface Run {
   extraInstructions?: string;
   ticketReviewPolicy?: TicketReviewPolicy; // optional for compatibility with runs created before this field existed
   pauseBeforeFinal?: boolean;  // stop once every ticket is in, so the owner can triage carried findings
+  fallow?: string;             // pinned Fallow version, or off
+  sizeExclude?: string[];
+  squashMigrations?: RepoConfig["squashMigrations"];
+  sizeLog?: Array<{ at: string; lines: number; delta: number }>; // net added lines vs base, after each merge and final fix round
+  finalTrimmed?: number;       // the final fix attempt whose trim already ran
+  checkedHead?: string;        // the integration head a final-phase cut already verified green, so the check step need not repeat it
+  finalBlockingCounts?: number[]; // blocking findings per whole-branch review round, for the convergence stop
   phase: "tickets" | "final" | "done" | "stopped";
-  finalStep: "reconcile" | "simplify" | "check" | "review" | "fix" | "publish" | "done";
+  finalStep: "reconcile" | "simplify" | "squash" | "check" | "review" | "fix" | "publish" | "done"; // "simplify" is the fresh-eyes condense
   finalRound: number;
   finalFixAttempts?: number;   // separate from completed reviews: failed checks also need a retry budget
   finalCheckAttempts?: number;
@@ -504,7 +514,7 @@ const REVIEW_SCHEMA = {
         required: ["id", "severity", "axis", "path", "evidence", "fix"],
         properties: {
           id: { type: "string" }, severity: { type: "string", enum: ["critical", "high", "medium", "low"] },
-          axis: { type: "string", enum: ["standards", "spec"] },
+          axis: { type: "string", enum: ["standards", "spec", "lean"] },
           path: { type: "string" }, evidence: { type: "string" }, fix: { type: "string" },
         },
       },
@@ -547,6 +557,12 @@ const BUILD_SCHEMA = {
 // which fires in \`claude -p\` but not in \`codex exec\`: alternating builders would alternate styles.
 const ECONOMY = `ECONOMY: before writing code, reuse what this repository already has (a helper, type or pattern a few files over), then the standard library or platform, then an installed dependency; only then write the minimum new code. Add no abstraction, option, file or test suite the ticket does not need. If a skill named \`ponytail\` is available, follow it.`;
 
+// Reviews that rated rare races critical never converged: each round found a new one in unchanged code, and every fix added code.
+const SEVERITY_LIMITS = `A defect is critical or high only when a user hits it in normal use, or it loses data or opens a security hole; state the steps that reproduce it. Rare timing races, clock skew, slow-service corners and hostile or custom clients are at most medium unless the spec explicitly requires handling them. If the spec has an "accepted" or "not designed for" section, what it covers is not a finding.`;
+
+// What the trim and condense passes may never cut.
+const NEVER_CUT = `Only delete, inline or merge code within the branch's own changes. Never change behaviour, what a test asserts, public contracts, validation at trust boundaries, error handling that prevents data loss, or security.`;
+
 // What is, and is not, the owner's to decide. The builder is held to it and tags each request with the category it
 // falls under; Jev reads it to flag a request that falls outside it. Under autopilot a `hard` category stops the
 // ticket whatever Jev says: these are the calls the owner never delegates.
@@ -583,7 +599,7 @@ ${JSON.stringify(blockers, null, 2)}
 DO NOT FIX THESE (${notes.length}). They are recorded notes. Touching them rewrites the diff, which gives the next review a new surface to find new defects in, which is what turns one round into four. List them verbatim in \`deviations\` as carried notes and leave the code alone:
 ${JSON.stringify(notes, null, 2)}
 
-For each blocking finding, either fix it or, with concrete evidence it is wrong, say so in \`deviations\` with its id. Do not silently ignore a blocking finding. Change as little as the fixes require, and prefer reusing or deleting code over adding it: a small delta is reviewed quickly and merges.`);
+For each blocking finding, either fix it or, with concrete evidence it is wrong, say so in \`deviations\` with its id. You may also close one without new code, recorded in \`deviations\` as \`<id>: accepted risk per spec: "<quote>"\` when the spec accepts that risk, or \`<id>: fixed by deleting <x>\` when removing code discharges it. Do not silently ignore a blocking finding. Change as little as the fixes require, and prefer reusing or deleting code over adding it: a small delta is reviewed quickly and merges.`);
   } else if (opts.resumed) {
     parts.push(`SITUATION: a previous builder session on this ticket was interrupted. Inspect \`git status\` and \`git log\` first, keep what is correct, and continue the ticket to completion.`);
   } else {
@@ -636,13 +652,15 @@ The supervisor already ran the verification command \`${run.check}\` on the head
 METHOD:
 1. Before reading any summary or commit message, derive the acceptance checks yourself from the ticket's criteria and the spec's user stories.
 2. Invoke the skill named \`code-review\` with the base commit above as the fixed point. It runs two axes: Standards (repository conventions in AGENTS.md / CLAUDE.md and existing patterns) and Spec (does the diff do what the ticket and spec ask, no more and no less). Then verify the claims yourself: trace callers, shared state, and edge cases beyond the diff's file list.
-3. Assertions must express acceptance criteria or valid regressions, not merely confirm whatever the implementation happens to do. Flag tautological or implementation-coupled tests. A UI change owes browser evidence: open the builder's screenshots (paths in its checks_run) and judge them against the acceptance criteria. A UI change with no browser evidence is HIGH.
-${opts.priorHeadSha && opts.priorFindings?.length ? `4. THIS IS A RE-REVIEW. Your job is narrow: confirm each prior critical/high finding is discharged, and read what changed since your last review — \`git diff ${opts.priorHeadSha ?? opts.baseSha}..${opts.headSha}\` — for defects the change itself introduces. Focus on the prior findings and the new diff, while tracing relevant surrounding code. A newly discovered defect must retain its actual severity, including critical or high, even when the affected code has not changed. Do not relitigate a resolved item without new evidence.\n\nPRIOR FINDINGS (JSON):\n${JSON.stringify(opts.priorFindings, null, 2)}\n` : ""}
+3. Leanness is a third axis (\`axis: "lean"\`, any severity): report code that could be smaller (speculative generality, duplication, defensive code for a risk the spec accepts, an abstraction with one use) whose fix is a deletion or an inlining.
+4. Assertions must express acceptance criteria or valid regressions, not merely confirm whatever the implementation happens to do. Flag tautological or implementation-coupled tests. A UI change owes browser evidence: open the builder's screenshots (paths in its checks_run) and judge them against the acceptance criteria. A UI change with no browser evidence is HIGH.
+${opts.priorHeadSha && opts.priorFindings?.length ? `5. THIS IS A RE-REVIEW of the fix, not of the branch. Verify each prior finding against \`git diff ${opts.priorHeadSha}..${opts.headSha}\`, and check that fix diff for regressions it introduces, tracing surrounding code as needed. Do not raise new findings on code unchanged since the prior review unless critical: a newly discovered defect there is reported only if it is critical. Do not relitigate a resolved item without new evidence.\n\nPRIOR FINDINGS (JSON):\n${JSON.stringify(opts.priorFindings, null, 2)}\n` : ""}
 SEVERITY. Only \`critical\` and \`high\` send a ticket back; \`medium\` and \`low\` are recorded as notes and cost nothing. Rate by consequence, not by how much the code annoys you:
 - critical: data loss, a security hole, or a defect that reaches the user on the main path.
-- high: the ticket's stated behaviour is not delivered, or is delivered wrongly; a stated acceptance criterion is unmet; a bug in an edge case a user can reach; **an assertion that cannot fail, or a branch carrying a stated criterion with no test at all, where you can name the mutation that stays green**; evidence the ticket owes (a recorded mutation, a capture) that was never produced.
+- high: the ticket's stated behaviour is not delivered, or is delivered wrongly; a stated acceptance criterion is unmet; a bug a user hits in normal use; **an assertion that cannot fail, or a branch carrying a stated criterion with no test at all, where you can name the mutation that stays green**; evidence the ticket owes (a recorded mutation, a capture) that was never produced.
 - medium: a real weakness with no user-visible consequence — a stale comment, a leaky abstraction, an inefficiency, a convention broken without harm.
 - low: preference, naming, formatting, tidiness.
+${SEVERITY_LIMITS}
 Rate honestly in both directions. Do not inflate a note to force a fix, and do not deflate a real defect to be agreeable: an untested branch that would ship the very bug its ticket exists to fix is HIGH, not medium.
 
 ${opts.build ? `THE BUILDER'S OWN ACCOUNT, once you have formed your view. Treat every line as a claim to verify, never as proof, and never let it replace your reading of the diff. It is here because some of what a ticket owes — a mutation run and reverted, a capture taken — leaves no trace in the tree by design, and a reviewer who cannot see the claim reports it as missing when it was made.\nCHECKS THE BUILDER SAYS IT RAN:\n${JSON.stringify(opts.build.checks_run, null, 2)}\nWHAT IT SAYS IT DEPARTED FROM OR CARRIED:\n${JSON.stringify(opts.build.deviations, null, 2)}\nIf a claim is false — a mutation it says went red that could not have, a commit it says carries work that is empty — that is a HIGH finding, and say which claim.\n` : ""}
@@ -658,10 +676,14 @@ Your final message must be ONLY a JSON object matching this schema (no prose aro
 ${JSON.stringify(REVIEW_SCHEMA)}`;
 }
 
-function simplifyPrompt(run: Run) {
-  return `You are the BUILDER doing the final quality pass on the integrated feature branch \`${run.branch}\`. Working directory: the integration worktree. Spec: ${run.specSnapshot}.
+// Run by the agent that did not build, so the cut is made with fresh eyes. The supervisor keeps it only if it is green and smaller.
+function cutPrompt(run: Run, base: string, condense: boolean) {
+  const task = condense
+    ? `You are the CONDENSER: fresh eyes on the integrated feature branch \`${run.branch}\`, which you did not build. Read the spec and the whole-branch diff \`git diff ${base}...HEAD\`. First write a one-page lean target in markdown, as your \`summary\`: what the feature needs, and what can go. Then make those cuts. If a skill named \`ponytail-review\` is available, use it to find more.`
+    : `You are the TRIMMER, not the builder, of branch \`${run.branch}\`. A fix round just went green. Make the branch's own changes, \`git diff ${base}...HEAD\`, smaller.`;
+  return `${task} Working directory: its worktree. Spec: ${run.specSnapshot}.
 
-If a skill named \`ponytail-review\` is available, invoke it over the whole feature, \`git diff ${run.baseSha}...HEAD\`, and apply what it finds that keeps behaviour. Then invoke the skill named \`simplify\` over the same diff. Quality cleanup only (reuse, simplification, efficiency, altitude); do not change behaviour. Then run \`${run.check}\` and commit. Do not push. Do not edit the spec or tickets.
+${NEVER_CUT} The branch's net added lines must end smaller; if nothing can go safely, change nothing. Run focused tests, then commit. Do not push. Do not edit the spec or tickets. The supervisor then runs \`${run.check}\` itself and discards your commits unless it is green and the branch is smaller.
 
 ${ECONOMY}
 
@@ -679,7 +701,7 @@ function reconcilePrompt(run: Run) {
 All tickets are now integrated. Resolve these carried critical/high findings against the combined tree:
 ${JSON.stringify(carried, null, 2)}
 
-For each finding, make the smallest correct change and add or improve focused regression evidence. If a finding is wrong or already resolved by later integrated work, verify that concretely and record its id and evidence in \`deviations\`. Do not perform unrelated cleanup; the separate simplify pass follows. Run focused checks as needed, commit everything, and do not push or edit the spec or tickets. Make the simplest reversible choice when implementation details are underspecified. Request an owner decision only when no safe reversible path exists under the decision boundary in the repository instructions.
+For each finding, make the smallest correct change and add or improve focused regression evidence. If a finding is wrong or already resolved by later integrated work, verify that concretely and record its id and evidence in \`deviations\`. Do not perform unrelated cleanup; the separate condense pass follows. Run focused checks as needed, commit everything, and do not push or edit the spec or tickets. Make the simplest reversible choice when implementation details are underspecified. Request an owner decision only when no safe reversible path exists under the decision boundary in the repository instructions.
 
 ${ECONOMY}
 
@@ -896,9 +918,10 @@ const JEV_MODEL = "jev-1.13.0";          // pinned: the threshold was measured o
 const JEV_URL = process.env.DUET_JEV_URL ?? "https://api.typesafe.ai/v1/systemone"; // overridden only by the regression tests
 const JEV_DISPUTE_THRESHOLD = 0.8;
 const JEV_RUBRIC = `critical: data loss, a security hole, or a defect that reaches the user on the main path.
-high: the ticket's stated behaviour is not delivered, or is delivered wrongly; a stated acceptance criterion is unmet; a bug in an edge case a user can reach; an assertion that cannot fail, or a branch carrying a stated criterion with no test at all; evidence the ticket owes that was never produced.
+high: the ticket's stated behaviour is not delivered, or is delivered wrongly; a stated acceptance criterion is unmet; a bug a user hits in normal use; an assertion that cannot fail, or a branch carrying a stated criterion with no test at all; evidence the ticket owes that was never produced.
 medium: a real weakness with no user-visible consequence — a stale comment, a leaky abstraction, an inefficiency, a convention broken without harm.
-low: preference, naming, formatting, tidiness.`;  // mirrors the SEVERITY block of reviewPrompt
+low: preference, naming, formatting, tidiness.
+${SEVERITY_LIMITS}`;  // mirrors the SEVERITY block of reviewPrompt
 
 function jevKey(): string | undefined {
   if (process.env.TYPESAFE_API_KEY) return process.env.TYPESAFE_API_KEY;
@@ -971,9 +994,10 @@ async function cleanHead(cwd: string): Promise<string> {
   return (await git(cwd, "rev-parse", "HEAD")).out;
 }
 
-async function runCheck(run: Run, cwd: string, logPath: string, opts: { final?: boolean } = {}): Promise<{ ok: boolean; log: string }> {
+interface CheckResult { ok: boolean; log: string; code?: number; cmd?: string }
+async function runCheck(run: Run, cwd: string, logPath: string, opts: { final?: boolean; cmd?: string } = {}): Promise<CheckResult> {
   mkdirSync(dirname(logPath), { recursive: true });
-  const cmd = checkCommand(run, opts.final);
+  const cmd = opts.cmd ?? checkCommand(run, opts.final);
   let head: string;
   try { head = await cleanHead(cwd); }
   catch (e) {
@@ -993,7 +1017,98 @@ async function runCheck(run: Run, cwd: string, logPath: string, opts: { final?: 
   } catch (e) { integrityError = (e as Error).message; }
   const text = `$ ${cmd}\n(head ${head}, exit ${code}${timedOut ? ", timed out" : ""})\n${integrityError ? `Verification invalid: ${integrityError}\n` : ""}\n--- stdout ---\n${out}\n--- stderr ---\n${err}`;
   writeFileSync(logPath, text);
-  return { ok: code === 0 && !timedOut && !integrityError, log: logPath };
+  return { ok: code === 0 && !timedOut && !integrityError, log: logPath, code, cmd };
+}
+
+const FALLOW_VERSION = "3.52.0"; // pinned: a new release can find new things in unchanged code
+const fallowVersion = (v: RepoConfig["fallow"]) => (v === true ? FALLOW_VERSION : typeof v === "string" && v ? v : undefined);
+
+/**
+ * The check, then (when configured) a Fallow audit of what changed since `base`. Fallow is deterministic:
+ * exit 1 means the change added dead code, duplication, complexity or a cycle, and fails like a red check;
+ * exit 2 (or any other) is the tool failing, logged and never a gate. Its cache goes to the run dir, not the tree.
+ */
+async function verify(run: Run, cwd: string, logPath: string, base: string, final = false): Promise<CheckResult> {
+  const c = await runCheck(run, cwd, logPath, { final });
+  if (!c.ok || !run.fallow) return c;
+  const cmd = `FALLOW_CACHE_DIR='${join(runDir(run), "fallow-cache")}' npx --yes fallow@${run.fallow} audit --base ${base} --quiet`;
+  const f = await runCheck(run, cwd, logPath.replace(/\.log$/, "-fallow.log"), { cmd });
+  if (f.ok) return c;
+  if (f.code === 1) { log(run, `fallow audit failed at ${short(base)}..HEAD (log: ${f.log})`); return f; }
+  log(run, `fallow audit errored (exit ${f.code}); not gating (log: ${f.log})`);
+  await gitTry(cwd, "reset", "--hard"); await gitTry(cwd, "clean", "-fd"); // whatever a broken tool left must not dirty the checked tree
+  return c;
+}
+
+const SIZE_EXCLUDE = ["**/bun.lock", "**/bun.lockb", "**/package-lock.json", "**/yarn.lock", "**/pnpm-lock.yaml", "**/Cargo.lock", "**/go.sum", "**/Gemfile.lock", "**/poetry.lock", "**/Package.resolved"];
+/** Net added lines (added − deleted) from `base` to `head`, leaving out `sizeExclude` globs or path prefixes. */
+async function netLines(run: Run, base: string, head: string): Promise<number> {
+  const excluded = (run.sizeExclude ?? SIZE_EXCLUDE).map((x) => (p: string) => p.startsWith(x.replace(/\/?$/, "/")) || p === x || new Bun.Glob(x).match(p));
+  let n = 0;
+  for (const line of (await git(run.repo, "diff", "--numstat", "--no-renames", base, head)).out.split("\n").filter(Boolean)) {
+    const [add, del, path] = line.split("\t");
+    if (add !== "-" && !excluded.some((e) => e(path))) n += Number(add) - Number(del);
+  }
+  return n;
+}
+async function measureSize(run: Run, label: string, head: string) {
+  const lines = await netLines(run, run.baseSha, head);
+  const delta = lines - (run.sizeLog?.at(-1)?.lines ?? 0);
+  (run.sizeLog ??= []).push({ at: label, lines, delta }); save(run);
+  log(run, `size: ${lines} net lines (${delta >= 0 ? "+" : ""}${delta} from ${label})`, { size: lines, delta });
+}
+
+/**
+ * A cut by the agent that did not build (the trim after a fix round, the final condense): kept only when the
+ * check (and Fallow) is green on it and the branch's net lines shrank; otherwise reset to the head before it.
+ * Returns the verified log when the cut was kept.
+ */
+async function cut(run: Run, agent: Agent, cwd: string, base: string, label: string, jobDir: string, final: boolean): Promise<CheckResult | undefined> {
+  const before = (await git(cwd, "rev-parse", "HEAD")).out;
+  const linesBefore = await netLines(run, base, before);
+  log(run, `${label} by ${agent}`);
+  const r = await callAgentRetrying({ agent, role: "build", cwd, run, model: agent === "claude" ? run.claudeModel : run.codexModel, timeoutMinutes: run.timeoutMinutes, prompt: cutPrompt(run, base, label === "condense"), schema: BUILD_SCHEMA, jobDir, extraWritableDirs: [run.gitCommonDir] });
+  if (label === "condense" && r.ok) writeFileSync(join(runDir(run), "condense.md"), normalizeBuild(r.json).summary + "\n");
+  stopWorktreeProcesses(run, cwd);
+  if ((await gitTry(cwd, "status", "--porcelain")).out) { await git(cwd, "add", "-A"); await git(cwd, "commit", "-q", "-m", `chore: commit uncommitted ${label} changes`); }
+  const head = (await git(cwd, "rev-parse", "HEAD")).out;
+  if (head === before) { log(run, `${label}: no change`); return undefined; }
+  const c = await verify(run, cwd, join(jobDir, "check.log"), base, final);
+  const linesAfter = await netLines(run, base, head);
+  if (c.ok && linesAfter < linesBefore) {
+    log(run, `${label} kept: removed ${linesBefore - linesAfter} net lines (${linesBefore} → ${linesAfter})`, { removed: linesBefore - linesAfter });
+    return c;
+  }
+  await git(cwd, "reset", "--hard", before); await gitTry(cwd, "clean", "-fd");
+  log(run, `${label} discarded: ${c.ok ? `net lines ${linesBefore} → ${linesAfter}, not smaller` : `check red (${c.log})`}; reset to ${short(before)}`);
+  return undefined;
+}
+
+/** More than one new file under the migration paths: restore them to the base and regenerate one. Reset if anything fails. */
+async function squashMigrations(run: Run, jobs: string): Promise<CheckResult | undefined> {
+  const sq = run.squashMigrations; const iw = run.integrationWorktree;
+  if (!sq?.paths?.length || !sq.command) return undefined;
+  const added = (await git(iw, "diff", "--name-only", "--no-renames", "--diff-filter=A", run.baseSha, "HEAD", "--", ...sq.paths)).out.split("\n").filter(Boolean);
+  if (added.length <= 1) return undefined;
+  const before = (await git(iw, "rev-parse", "HEAD")).out;
+  for (const p of sq.paths) await gitTry(iw, "checkout", run.baseSha, "--", p); // a path absent at base has only added files
+  for (const f of added) rmSync(join(iw, f), { force: true });
+  const cmd = sq.command.replaceAll("{slug}", slugify(basename(dirname(run.spec))));
+  const r = await sh(["sh", "-lc", cmd], { cwd: iw, allowFail: true });
+  writeFileSync(join(jobs, "squash.log"), `$ ${cmd}\n(exit ${r.code})\n${r.out}\n${r.err}\n`);
+  let c: CheckResult | undefined;
+  if (r.code === 0) {
+    await git(iw, "add", "-A");
+    await gitTry(iw, "commit", "-q", "-m", "chore: squash this branch's migrations into one");
+    c = await verify(run, iw, join(jobs, "squash-check.log"), run.baseSha, true);
+  }
+  if (!c?.ok) {
+    await git(iw, "reset", "--hard", before); await gitTry(iw, "clean", "-fd");
+    log(run, `squash discarded: ${r.code !== 0 ? `command exited ${r.code}` : `check red (${c?.log})`}; reset to ${short(before)} (log: ${join(jobs, "squash.log")})`);
+    return undefined;
+  }
+  log(run, `squash: ${added.length} new migration files → one`);
+  return c;
 }
 
 // ───────────────────────────── decisions ─────────────────────────────
@@ -1142,13 +1257,18 @@ async function ticketPipeline(run: Run, t: Ticket): Promise<void> {
 
     // ── supervisor's own check ──
     t.status = "checking"; save(run);
-    const check = await runCheck(run, wt, join(jobs, `check-${t.attempts}.log`));
+    let check = await verify(run, wt, join(jobs, `check-${t.attempts}.log`), t.baseSha!);
     log(run, `ticket ${t.id} check ${check.ok ? "green" : "RED"} at ${short(t.headSha)}`);
     if (!check.ok) {
       if (t.round >= run.maxRounds) { t.status = "failed"; t.note = "checks red after max rounds"; save(run); appendComment(t.source, `duet: verification red after ${t.round} rounds; stopped.`); return; }
       t.round += 1;
-      t.lastReview = { verdict: "REVISE", summary: "Verification command failed.", coverage: [], limitations: [], findings: [{ id: `CHECK-${t.attempts}`, severity: "high", axis: "spec", path: check.log, evidence: `\`${run.check}\` exited non-zero; log at ${check.log}`, fix: "Make the verification command pass without weakening tests." }] };
+      t.lastReview = { verdict: "REVISE", summary: "Verification command failed.", coverage: [], limitations: [], findings: [{ id: `CHECK-${t.attempts}`, severity: "high", axis: "spec", path: check.log, evidence: `\`${check.cmd ?? run.check}\` exited non-zero; log at ${check.log}`, fix: "Make the verification command pass without weakening tests." }] };
       mode = "fix"; save(run); continue;
+    }
+    // a green fix round is trimmed by the other agent; kept only if still green and smaller
+    if (mode === "fix") {
+      const trimmed = await cut(run, reviewer, wt, t.baseSha!, `ticket ${t.id} trim`, join(jobs, `trim-${t.attempts}`), false);
+      if (trimmed) { check = trimmed; t.headSha = (await git(wt, "rev-parse", "HEAD")).out; save(run); }
     }
 
     // ── independent review ──
@@ -1244,6 +1364,7 @@ async function ticketPipeline(run: Run, t: Ticket): Promise<void> {
       log(run, `ticket ${t.id} MERGED as ${short(t.mergedSha)}`);
       harvestArtifacts(run, t);
       await gitTry(run.repo, "worktree", "remove", "--force", wt);
+      await measureSize(run, `ticket ${t.id}`, t.mergedSha!);
       return;
     }
     // conflict or red integration: bring the integration branch into the ticket branch and let the builder reconcile
@@ -1484,24 +1605,35 @@ async function runFinalPhase(run: Run) {
       if (!await finishFinalBuild(run, r, "reconcile")) return;
       run.finalStep = "simplify"; continue;
     }
-    if (run.finalStep === "simplify") {
-      log(run, `final: simplify pass by ${run.builder}`);
-      let simplifyJob = join(jobs, "simplify");
-      for (let attempt = 2; existsSync(simplifyJob); attempt++) simplifyJob = join(jobs, `simplify-${attempt}`);
-      const r = await callAgentRetrying({ agent: run.builder, role: "build", cwd: iw, run, model: model(run.builder), timeoutMinutes: run.timeoutMinutes, prompt: simplifyPrompt(run), schema: BUILD_SCHEMA, jobDir: simplifyJob, extraWritableDirs: [run.gitCommonDir] });
-      if (!await finishFinalBuild(run, r, "simplify")) return;
-      run.finalStep = "check"; continue;
+    if (run.finalStep === "simplify" || run.finalStep === "squash") {
+      // fresh-eyes condense by the non-builder, then the migration squash; each kept only when verified green
+      let job = join(jobs, run.finalStep === "simplify" ? "condense" : "squash");
+      for (let attempt = 2; existsSync(job); attempt++) job = join(jobs, `${basename(job).replace(/-\d+$/, "")}-${attempt}`);
+      mkdirSync(job, { recursive: true });
+      const kept = run.finalStep === "simplify" ? await cut(run, run.reviewer, iw, run.baseSha, "condense", job, true) : await squashMigrations(run, job);
+      run.integrationHead = (await git(iw, "rev-parse", "HEAD")).out;
+      if (kept) { run.checkedHead = run.integrationHead; run.finalCheckLog = kept.log; }
+      run.finalStep = run.finalStep === "simplify" ? "squash" : "check"; continue;
     }
     if (run.finalStep === "check") {
+      if (run.checkedHead === run.integrationHead) { run.checkedHead = undefined; run.finalStep = "review"; continue; }
       run.finalCheckAttempts = (run.finalCheckAttempts ?? 0) + 1;
       run.finalCheckLog = join(jobs, `check-${run.finalCheckAttempts}.log`);
       save(run);
-      const c = await runCheck(run, iw, run.finalCheckLog, { final: true });
+      const c = await verify(run, iw, run.finalCheckLog, run.baseSha, true);
       log(run, `final: check ${c.ok ? "green" : "RED"} at ${short(run.integrationHead)}`);
       if (!c.ok) {
         if ((run.finalFixAttempts ?? 0) >= run.maxRounds) { run.phase = "stopped"; run.stopReason = "final verification red after max fix attempts"; save(run); return; }
-        run.finalReview = { verdict: "REVISE", summary: "Final verification failed.", coverage: [], limitations: [], findings: [{ id: `CHECK-F${run.finalRound + 1}`, severity: "high", axis: "spec", path: c.log, evidence: `\`${checkCommand(run, true)}\` failed on the integrated branch; log at ${c.log}`, fix: "Make it pass without weakening tests." }] };
+        run.finalReview = { verdict: "REVISE", summary: "Final verification failed.", coverage: [], limitations: [], findings: [{ id: `CHECK-F${run.finalRound + 1}`, severity: "high", axis: "spec", path: c.log, evidence: `\`${c.cmd ?? checkCommand(run, true)}\` failed on the integrated branch; log at ${c.log}`, fix: "Make it pass without weakening tests." }] };
         run.finalStep = "fix"; continue;
+      }
+      // a green final fix round: trimmed by the non-builder, then measured
+      if ((run.finalFixAttempts ?? 0) > (run.finalTrimmed ?? 0)) {
+        run.finalTrimmed = run.finalFixAttempts; save(run);
+        const trimmed = await cut(run, run.reviewer, iw, run.baseSha, "final trim", join(jobs, `trim-${run.finalFixAttempts}`), true);
+        run.integrationHead = (await git(iw, "rev-parse", "HEAD")).out;
+        if (trimmed) run.finalCheckLog = trimmed.log;
+        await measureSize(run, `final fix ${run.finalFixAttempts}`, run.integrationHead);
       }
       run.finalStep = "review"; continue;
     }
@@ -1524,8 +1656,11 @@ async function runFinalPhase(run: Run) {
       if (disputes.length) { save(run); appendFileSync(join(runDir(run), "final-review.md"), `\n## Jev severity disputes (${run.autopilot ? "fixed in the loop under autopilot" : "recorded only"})\n${disputes.map((d) => `- ${d.id} [${d.severity}] blocks=${d.blocks.toFixed(2)}`).join("\n")}\n`); }
       if (run.autopilot && review.verdict === "APPROVED" && review.findings.some((f) => f.jevBlocking)) review.verdict = "REVISE";
       if (review.verdict === "APPROVED") { run.finalUnresolved = false; run.finalStep = "publish"; continue; }
-      if (review.verdict === "BLOCKED" || run.finalRound >= run.maxRounds) {
-        const why = `final review ${review.verdict} after ${run.finalRound} round(s); see final-review.md`;
+      // converging means fewer blocking findings each round; two rounds without a decrease is a review finding new things, not a fix closing them
+      const counts = (run.finalBlockingCounts ??= []); counts.push(blocking(review.findings).length);
+      const flat = counts.length >= 3 && counts.at(-1)! >= counts.at(-2)! && counts.at(-2)! >= counts.at(-3)!;
+      if (review.verdict === "BLOCKED" || run.finalRound >= run.maxRounds || flat) {
+        const why = flat && review.verdict !== "BLOCKED" ? `final review not converging: ${counts.join(", ")} blocking finding(s) per round; see final-review.md` : `final review ${review.verdict} after ${run.finalRound} round(s); see final-review.md`;
         if (run.autopilot) { run.finalUnresolved = true; log(run, `final: ${why} — autopilot publishes and ranks its findings first in flags.md`); run.finalStep = "publish"; continue; }
         run.phase = "stopped"; run.stopReason = why; save(run); return;
       }
@@ -1750,6 +1885,7 @@ async function cmdStart(flags: Record<string, string | boolean>, dryRun = false)
   console.log(`  check     ${check}`);
   const checkFinal = (flags["check-final"] as string) ?? repoCfg.checkFinal;
   if (checkFinal) console.log(`  final     ${check} && ${checkFinal}`);
+  console.log(`  fallow    ${fallowVersion(repoCfg.fallow) ?? "off"}`);
   console.log(`  parallel  ${flags.parallel ?? repoCfg.parallel ?? 1}`);
   console.log(`  tickets   ${tickets.length} in ${fetched ? `${fetched.remote.repo}#${fetched.remote.issue} (GitHub sub-issues)` : ticketsDir}`);
   for (const h of fetched?.human ?? []) console.log(`    #${h.number} ${h.title}  (ready-for-human: not built)`);
@@ -1790,6 +1926,7 @@ async function cmdStart(flags: Record<string, string | boolean>, dryRun = false)
     push: Boolean(flags.push ?? repoCfg.push ?? false), pr: Boolean(flags.pr ?? repoCfg.pr ?? false),
     claudeModel, codexModel, allowRedBaseline: flags["allow-red-baseline"] === true || undefined,
     extraInstructions: repoCfg.extraInstructions, ticketReviewPolicy: reviewPolicy, pauseBeforeFinal: repoCfg.pauseBeforeFinal, autopilot: autopilot || undefined,
+    fallow: fallowVersion(repoCfg.fallow), sizeExclude: repoCfg.sizeExclude, squashMigrations: repoCfg.squashMigrations,
     phase: "tickets", finalStep: "simplify", finalRound: 0, tickets: Object.fromEntries(tickets.map((t) => [t.id, t])), decisions: {}, maxRounds: repoCfg.maxRounds ?? MAX_ROUNDS, jevDisputeThreshold: repoCfg.jevDisputeThreshold,
   };
   save(run);
@@ -1841,6 +1978,9 @@ async function cmdResume(id: string, auto = false) {
   if (cfg.artifacts) run.artifacts = cfg.artifacts;
   if (cfg.worktreeFiles) run.worktreeFiles = cfg.worktreeFiles;
   if (cfg.pauseBeforeFinal !== undefined) run.pauseBeforeFinal = cfg.pauseBeforeFinal;
+  if (cfg.fallow !== undefined) run.fallow = fallowVersion(cfg.fallow);
+  if (cfg.sizeExclude) run.sizeExclude = cfg.sizeExclude;
+  if (cfg.squashMigrations !== undefined) run.squashMigrations = cfg.squashMigrations;
   if (String(process.argv).includes("--allow-red-baseline")) run.allowRedBaseline = true;
   if (process.argv.includes("--autopilot")) run.autopilot = true;
   if (run.remote) await warnRemoteDrift(run);
@@ -1853,6 +1993,7 @@ async function cmdResume(id: string, auto = false) {
     if (t.status === "failed" && String(process.argv).includes("--retry-failed")) { t.status = "pending"; t.note = undefined; }
   }
   if (run.phase === "stopped") {
+    run.finalBlockingCounts = undefined; // the owner's resume restarts the convergence count
     run.phase = Object.values(run.tickets).every((t) => ["merged", "skipped"].includes(t.status)) ? "final" : "tickets";
     // Carried blockers (an owner's `duet carry`, or a run stopped before its final phase began) are reconciled before simplify.
     if (run.phase === "final" && run.finalStep === "simplify" && carriedReviewContext(run, true).length) run.finalStep = "reconcile";
@@ -1964,6 +2105,8 @@ function printStatus(run: Run, quick = false) {
   for (const r of [head, ...rows]) console.log("  " + r.map((c, i) => (i < r.length - 1 ? c.padEnd(w[i]) : c)).join("  "));
   const open = Object.values(run.decisions).filter((d) => !d.answer);
   if (open.length) { console.log(`\n  decisions waiting:`); for (const d of open) console.log(`    ${d.id} ${d.title}  → duet answer ${run.id} ${d.id} "..."  (${join(runDir(run), "decisions", d.id + ".md")})`); }
+  const size = run.sizeLog?.at(-1);
+  if (size) console.log(`\n  size: ${size.lines} net lines vs base (${size.delta >= 0 ? "+" : ""}${size.delta} from ${size.at})`);
   if (run.stopReason) console.log(`\n  stopped: ${run.stopReason}\n  resume with: duet resume ${run.id}`);
   if (run.phase === "done" && run.teardown?.completedAt)
     console.log(`\n  done. worktrees cleaned ${run.teardown.completedAt}; retained branch: ${run.teardown.retainedBranch}\n  merge when ready: git -C ${run.repo} merge --no-ff ${run.branch}`);

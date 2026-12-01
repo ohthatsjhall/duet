@@ -19,7 +19,11 @@ p = pathlib.Path
 prompt = sys.stdin.read()
 scenario = os.environ.get('DUET_TEST_SCENARIO', '')
 review = 'You are the INDEPENDENT REVIEWER.' in prompt
-simplify = 'doing the final quality pass' in prompt
+simplify = 'You are the CONDENSER' in prompt
+trim = 'You are the TRIMMER' in prompt
+def commit(msg):
+    subprocess.run(['git','add','-A'],check=True,stdout=subprocess.DEVNULL)
+    subprocess.run(['git','commit','-qm',msg],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 final = p.cwd().name == 'integration'
 log = p(os.environ['DUET_TEST_CALLS'])
 def reply(result):
@@ -49,11 +53,11 @@ if scenario == 'review-crash-once' and review and p(sys.argv[0]).name == 'codex'
     if not flag.exists():
         flag.write_text('1'); print(json.dumps({'type':'thread.started','thread_id':'simulated'})); sys.stdout.flush(); os._exit(139)
 with log.open('a') as f:
-    f.write(json.dumps({'review':review, 'final':final, 'simplify':simplify, 'prompt':prompt, 'args':sys.argv, 'secret':p('secret.env').exists(), 'bg_disabled':os.environ.get('CLAUDE_CODE_DISABLE_BACKGROUND_TASKS')=='1', 'api_keys':[k for k in ('ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','OPENAI_API_KEY','CODEX_API_KEY') if k in os.environ]})+'\n')
+    f.write(json.dumps({'review':review, 'final':final, 'simplify':simplify, 'trim':trim, 'prompt':prompt, 'args':sys.argv, 'secret':p('secret.env').exists(), 'bg_disabled':os.environ.get('CLAUDE_CODE_DISABLE_BACKGROUND_TASKS')=='1', 'api_keys':[k for k in ('ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','OPENAI_API_KEY','CODEX_API_KEY') if k in os.environ]})+'\n')
 if review:
     result = {'verdict':'APPROVED','summary':'Acceptance inspected','findings':[], 'coverage':['fixture acceptance'], 'limitations':[]}
     if scenario == 'empty-revise': result['verdict'] = 'REVISE'
-    if (scenario == 'revise-once' and not final) or (scenario == 'final-revise-once' and final):
+    if ((scenario == 'revise-once' or scenario.startswith('trim-')) and not final) or (scenario == 'final-revise-once' and final):
         prior=[json.loads(line) for line in log.read_text().splitlines()]
         if len([r for r in prior if r['review'] and r['final']==final])==1:
             result['verdict']='REVISE'
@@ -69,9 +73,24 @@ if review:
     if scenario == 'medium':
         result['verdict'] = 'REVISE'
         result['findings'] = [{'id':'F1','severity':'medium','axis':'standards','path':'behavior.txt','evidence':'Comment could be clearer','fix':'Clarify comment'}]
+    if scenario == 'final-flat' and final:
+        result['verdict'] = 'REVISE'
+        result['findings'] = [{'id':'R1','severity':'high','axis':'spec','path':'behavior.txt','evidence':'A new race every round','fix':'Add more code'}]
+elif trim or simplify:
+    if (trim and scenario == 'trim-shrinks') or (simplify and scenario == 'condense-shrinks'):
+        p('padding.txt').write_text('one\n'); commit('Trim padding')
+    if trim and scenario == 'trim-grows':
+        p('padding.txt').write_text('1\n2\n3\n4\n5\n6\n'); commit('Grow padding')
+    if trim and scenario == 'trim-red':
+        p('padding.txt').unlink(); commit('Remove padding')
+    result = {'status':'completed','summary':'# Lean target\nKeep behavior.txt; padding can go.','commits':[], 'checks_run':[], 'decision_requests':[], 'deviations':[]}
 else:
     if not final:
         p('behavior.txt').write_text('implemented\n')
+        if scenario.startswith(('trim-','condense-')): p('padding.txt').write_text('a\nb\nc\n')
+        if scenario == 'migrations':
+            p('migrations').mkdir(exist_ok=True)
+            p('migrations/0001_a.sql').write_text('create a;\n'); p('migrations/0002_b.sql').write_text('create b;\n')
         if scenario == 'semantic-conflict': p(f'part-{p.cwd().name}.txt').write_text('ticket part\n')
         subprocess.run(['git','add','-A'],check=True,stdout=subprocess.DEVNULL)
         subprocess.run(['git','commit','--allow-empty','-qm','Implement fixture'],check=True,stdout=subprocess.DEVNULL)
@@ -134,6 +153,15 @@ if args[0] == 'api':
     print(json.dumps([data] if '--slurp' in args else data)); sys.exit(0)
 if args[:2] == ['pr', 'create']: print('https://github.com/acme/widgets/pull/9')
 if args[:2] == ['issue', 'create']: print('https://github.com/acme/widgets/issues/77')
+'''
+
+FAKE_NPX = r'''#!/usr/bin/env python3
+import json, os, pathlib, sys
+calls = pathlib.Path(os.environ['DUET_TEST_CALLS']).with_name('npx-calls.jsonl')
+with calls.open('a') as f: f.write(json.dumps({'args':sys.argv[1:],'cache':os.environ.get('FALLOW_CACHE_DIR','')})+'\n')
+codes = os.environ.get('DUET_TEST_FALLOW_EXITS','0').split(',')
+n = len(calls.read_text().splitlines())
+print('fallow: fixture finding'); sys.exit(int(codes[min(n, len(codes)) - 1]))
 '''
 
 class FakeJev:
@@ -250,14 +278,18 @@ class DuetCliTests(unittest.TestCase):
         first_review=next(r for r in self.records() if r['review'])
         self.assertNotIn('THIS IS A RE-REVIEW',first_review['prompt'])
 
-    def test_repeat_review_can_report_newly_discovered_high_defects(self):
+    def test_repeat_review_reviews_the_fix_not_the_branch(self):
         self.start('revise-once')
         self.assertEqual(self.state['phase'],'done',self.last_output)
         reviews=[r for r in self.records() if r['review'] and not r['final']]
         self.assertEqual(len(reviews),2)
         self.assertIn('PRIOR FINDINGS',reviews[1]['prompt'])
-        self.assertNotIn('never as high',reviews[1]['prompt'])
-        self.assertIn('newly discovered',reviews[1]['prompt'])
+        self.assertIn('THIS IS A RE-REVIEW of the fix, not of the branch',reviews[1]['prompt'])
+        self.assertIn('Do not raise new findings on code unchanged since the prior review unless critical',reviews[1]['prompt'])
+        for r in reviews:
+            self.assertIn('axis: "lean"',r['prompt']); self.assertIn('Rare timing races',r['prompt'])
+        fix=next(r['prompt'] for r in self.records() if 'FIX ONLY THESE' in r['prompt'])
+        self.assertIn('accepted risk per spec',fix); self.assertIn('fixed by deleting',fix)
 
     def test_critical_findings_are_carried_but_still_block_the_final_gate(self):
         self.start('critical')
@@ -312,20 +344,6 @@ class DuetCliTests(unittest.TestCase):
         self.assertEqual(self.git('rev-parse',self.state['branch']).stdout.strip(),self.base)
         logs=list((self.run_path/'jobs/01').glob('check-*.log'))
         self.assertTrue(any('worktree' in p.read_text().lower() for p in logs))
-
-    def test_failed_simplify_stops_and_can_resume(self):
-        self.start('simplify-failed')
-        self.assertEqual(self.state['phase'],'stopped',self.last_output)
-        self.assertEqual(self.state['finalStep'],'simplify')
-        self.assertFalse(any(r['review'] and r['final'] for r in self.records()))
-        self.assertEqual((Path(self.state['integrationWorktree'])/'simplify-note.txt').read_text(),'preserved partial work\n')
-        self.env['DUET_TEST_SCENARIO']=''
-        self.cli('resume',self.state['id'])
-        self.state=json.loads((self.run_path/'state.json').read_text())
-        self.assertEqual(self.state['phase'],'done',self.last_output)
-        self.assertNotIn('stopped:',self.last_output)
-        original_reply=json.loads((self.run_path/'jobs/final/simplify/reply.json').read_text())
-        self.assertEqual(original_reply['status'],'failed')
 
     def test_repository_instructions_reach_every_agent_phase(self):
         self.start(extraInstructions='Keep the fixture developer servers untouched.')
@@ -425,16 +443,6 @@ class DuetCliTests(unittest.TestCase):
         self.start('reviewer-commits')
         self.assertEqual(self.state['phase'],'stopped',self.last_output)
         self.assertIn('reviewer',self.state['stopReason'])
-
-    def test_blocked_simplify_does_not_proceed_to_final_review(self):
-        self.start('simplify-blocked')
-        self.assertEqual(self.state['phase'],'stopped',self.last_output)
-        self.assertFalse(any(r['review'] and r['final'] for r in self.records()))
-
-    def test_failed_simplify_process_keeps_partial_work(self):
-        self.start('simplify-cli-fails',builder='claude')
-        self.assertEqual(self.state['phase'],'stopped',self.last_output)
-        self.assertEqual((Path(self.state['integrationWorktree'])/'simplify-note.txt').read_text(),'preserved partial work\n')
 
     def test_failed_final_fix_stops_without_claiming_completion(self):
         self.start('fix-failed',checkFinal='false')
@@ -712,6 +720,114 @@ class DuetCliTests(unittest.TestCase):
         self.state=json.loads((self.run_path/'state.json').read_text())
         self.assertEqual(self.state['phase'],'stopped')
         self.assertIn('not resuming automatically',self.state['stopReason'])
+
+    # ── leanness: fallow, size, trim, condense, squash, convergence ──
+
+    def fake_npx(self, exits):
+        npx=self.bin/'npx'; npx.write_text(FAKE_NPX); npx.chmod(0o755)
+        self.env['DUET_TEST_FALLOW_EXITS']=exits
+        return lambda: [json.loads(l) for l in (self.root/'npx-calls.jsonl').read_text().splitlines()]
+
+    def test_a_fallow_exit_1_goes_back_to_the_builder_as_a_failed_check(self):
+        calls=self.fake_npx('1,0')
+        self.start(fallow=True)
+        self.assertEqual(self.state['phase'],'done',self.last_output)
+        audits=calls()
+        self.assertEqual(audits[0]['args'],['--yes','fallow@3.52.0','audit','--base',self.base,'--quiet'])
+        self.assertTrue(audits[0]['cache'].startswith(str(self.run_path)))
+        self.assertTrue(any(a['args'][4]==self.state['baseSha'] for a in audits[1:]),'the final gate audits the whole branch')
+        fixes=[r['prompt'] for r in self.records() if 'FIX ONLY THESE' in r['prompt']]
+        self.assertEqual(len(fixes),1,self.last_output)
+        self.assertIn('fallow@3.52.0 audit',fixes[0].split('FIX ONLY THESE')[1].split('DO NOT FIX')[0])
+
+    def test_a_fallow_tool_error_is_logged_and_does_not_gate(self):
+        calls=self.fake_npx('2')
+        self.start(fallow='9.9.9')
+        self.assertEqual(self.state['phase'],'done',self.last_output)
+        self.assertIn('fallow@9.9.9',calls()[0]['args'])
+        self.assertFalse([r for r in self.records() if 'FIX ONLY THESE' in r['prompt']])
+        self.assertIn('fallow audit errored (exit 2)',(self.run_path/'events.jsonl').read_text())
+        plan=self.cli('plan','--spec',str(self.spec),'--check','true')
+        self.assertIn('fallow    9.9.9',plan.stdout)
+
+    def test_branch_size_is_logged_after_each_merge_and_shown_in_status(self):
+        (self.feature/'issues/02-other.md').write_text('# 02: Other\n\n**Blocked by:** 01\n\n**Status:** ready-for-agent\n')
+        self.start('condense-none',sizeExclude=['padding.txt'])
+        self.assertEqual(self.state['phase'],'done',self.last_output)
+        self.assertEqual([(s['at'],s['lines'],s['delta']) for s in self.state['sizeLog']],[('ticket 01',1,1),('ticket 02',1,0)])
+        self.assertIn('size: 1 net lines vs base',self.cli('status',self.state['id']).stdout)
+
+    def trim_run(self, scenario, check='true'):
+        self.start(scenario,check=check)
+        self.assertEqual(self.state['phase'],'done',self.last_output)
+        trims=[r for r in self.records() if r['trim']]
+        self.assertEqual(len(trims),1,self.last_output)
+        self.assertTrue(trims[0]['args'][0].endswith('claude'),'the trim is run by the agent that did not build')
+        return self.git('show',self.state['branch']+':padding.txt').stdout, (self.run_path/'events.jsonl').read_text()
+
+    def test_a_trim_that_shrinks_the_branch_is_kept(self):
+        padding,events=self.trim_run('trim-shrinks')
+        self.assertEqual(padding,'one\n')
+        self.assertIn('trim kept: removed 2 net lines',events)
+        second=[r for r in self.records() if r['review'] and not r['final']][1]
+        self.assertEqual(second['prompt'].split('Head commit: ')[1].splitlines()[0],self.state['tickets']['01']['headSha'])
+
+    def test_a_trim_that_grows_the_branch_is_discarded(self):
+        padding,events=self.trim_run('trim-grows')
+        self.assertEqual(padding,'a\nb\nc\n')
+        self.assertIn('trim discarded: net lines 4 → 7, not smaller',events)
+
+    def test_a_trim_that_turns_the_check_red_is_discarded(self):
+        padding,events=self.trim_run('trim-red',check='test -f padding.txt || ! test -f behavior.txt')
+        self.assertEqual(padding,'a\nb\nc\n')
+        self.assertIn('trim discarded: check red',events)
+
+    def test_condense_runs_as_the_non_builder_and_keeps_a_smaller_branch(self):
+        self.start('condense-shrinks')
+        self.assertEqual(self.state['phase'],'done',self.last_output)
+        condense=[r for r in self.records() if r['simplify']]
+        self.assertEqual(len(condense),1)
+        self.assertTrue(condense[0]['args'][0].endswith('claude'),'codex built, so claude condenses')
+        self.assertIn('ponytail-review',condense[0]['prompt'])
+        self.assertEqual(self.git('show',self.state['branch']+':padding.txt').stdout,'one\n')
+        self.assertIn('# Lean target',(self.run_path/'condense.md').read_text())
+        self.assertEqual(len(list((self.run_path/'jobs/final').glob('check-*.log'))),0,'a kept condense is already the verified check')
+
+    def test_a_failed_or_growing_condense_is_discarded_and_the_run_continues(self):
+        for scenario,builder in (('simplify-failed','codex'),('simplify-cli-fails','claude')):
+            self.start(scenario,builder=builder)
+            self.assertEqual(self.state['phase'],'done',self.last_output)
+            self.assertNotIn('simplify-note.txt',self.git('ls-tree','-r','--name-only',self.state['branch']).stdout)
+            self.assertIn('condense discarded',(self.run_path/'events.jsonl').read_text())
+            self.assertTrue(any(r['review'] and r['final'] for r in self.records()))
+            shutil.rmtree(self.home/'runs'); self.calls.unlink()
+
+    def migrations_base(self):
+        (self.repo/'migrations').mkdir(); (self.repo/'migrations/0000_init.sql').write_text('init;\n')
+        self.git('add','.'); self.git('commit','-qm','Base migration')
+
+    def test_squash_leaves_exactly_one_new_migration(self):
+        self.migrations_base()
+        self.start('migrations',squashMigrations={'paths':['migrations'],'command':"printf 'squashed;\\n' > migrations/0001_{slug}.sql"})
+        self.assertEqual(self.state['phase'],'done',self.last_output)
+        added=self.git('diff','--name-only','--diff-filter=A',self.state['baseSha'],self.state['branch'],'--','migrations').stdout.split()
+        self.assertEqual(added,['migrations/0001_feature.sql'])
+        self.assertIn('init;',self.git('show',self.state['branch']+':migrations/0000_init.sql').stdout)
+        self.assertIn("chore: squash this branch's migrations into one",self.git('log','--format=%s',self.state['branch']).stdout)
+
+    def test_a_failing_squash_command_is_reset(self):
+        self.migrations_base()
+        self.start('migrations',squashMigrations={'paths':['migrations'],'command':'echo partial > migrations/x.sql; exit 3'})
+        self.assertEqual(self.state['phase'],'done',self.last_output)
+        added=self.git('diff','--name-only','--diff-filter=A',self.state['baseSha'],self.state['branch'],'--','migrations').stdout.split()
+        self.assertEqual(added,['migrations/0001_a.sql','migrations/0002_b.sql'])
+        self.assertIn('squash discarded: command exited 3',(self.run_path/'events.jsonl').read_text())
+
+    def test_final_review_that_does_not_converge_stops(self):
+        self.start('final-flat',maxRounds=5)
+        self.assertEqual(self.state['phase'],'stopped',self.last_output)
+        self.assertIn('final review not converging: 1, 1, 1',self.state['stopReason'])
+        self.assertEqual(len([r for r in self.records() if r['review'] and r['final']]),3)
 
     # ── autopilot ──
 

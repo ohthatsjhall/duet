@@ -39,16 +39,18 @@ run starts from `<dir>/<slug>/spec.md` with no write-backs. Ticket files keep th
     duet start --spec <spec.md | #N>                   (the supervisor, hands off)
       per ticket, blockers first, N in parallel:
         builder: implement (tdd) → check → simplify → commit
-        supervisor: runs the check command itself
-        reviewer: fresh read-only session, code-review (standards + spec), JSON verdict
-        REVISE → builder fixes → check → fresh review   (max 2 rounds)
-        APPROVED → serialised merge into the integration branch → check again
+        supervisor: runs the check command itself (+ Fallow audit, if on)
+        reviewer: fresh read-only session, code-review (standards + spec + lean), JSON verdict
+        REVISE → builder fixes → check → other agent trims → re-review of the fix   (max 2 rounds)
+        APPROVED → serialised merge into the integration branch → check again → log branch size
         no convergence → record findings, merge the green ticket, carry them forward
         no safe reversible product choice → decision file, other tickets continue
       when all merged:
         builder: reconcile carried critical/high findings on the combined tree
-        builder: ponytail-review (if installed) → simplify over the whole branch → check
-        reviewer: authoritative whole-branch review → fix rounds (max 2)
+        reviewer agent: fresh-eyes condense (condense.md, then cuts; kept only if green and smaller)
+        supervisor: squash the branch's migrations into one (squashMigrations) → check (+ Fallow)
+        reviewer: authoritative whole-branch review → fix rounds (max 2), each trimmed and measured;
+          stops early if blocking findings do not decrease for two rounds
         optional: push, draft PR
     duet teardown <run-id>                              (after a successful run)
       verify recorded heads, clean worktrees and merged ticket branches
@@ -83,6 +85,31 @@ the per-ticket split matters more than a fully independent final pass.
       "pr": false,
       "extraInstructions": "appended to every agent prompt within its assigned role"
     }
+
+Leanness keys (all optional):
+
+    "fallow": true,                     // or "3.52.0": Fallow audit after every green check
+    "sizeExclude": ["**/bun.lock"],     // left out of the branch size (default: common lockfiles)
+    "squashMigrations": { "paths": ["apps/api/drizzle"],
+                          "command": "cd apps/api && bunx drizzle-kit generate --name {slug}" }
+
+`fallow` runs `npx --yes fallow@<version> audit --base <sha> --quiet` after a green check, with the
+ticket's base for a ticket and the run's base at the final gate (`true` pins 3.52.0; `duet plan` shows it).
+Exit 1 (the change added dead code, duplication, complexity or a cycle) fails like a red check and goes
+back to the builder; exit 2 is a tool error, logged, never a gate. Its cache goes under the run dir.
+
+Branch size is net added lines vs the run's base (`git diff --numstat`, minus `sizeExclude` globs or path
+prefixes). It is logged with its delta after every merge and every final fix round, and shown in `duet status`.
+It is measured, not budgeted: nothing stops on size. The trim and condense passes must shrink it.
+
+After every fix round whose check is green, the agent that did not build gets a trim pass: delete, inline or
+merge only, never behaviour, test meaning, public contracts, trust-boundary validation, data-loss error handling
+or security. It is kept only if the check (and Fallow) stays green and the net lines shrank; otherwise the
+worktree is reset to the pre-trim head. The final condense is the same, over the whole branch, after a one-page
+lean target in `runs/<id>/condense.md` (the agent returns it; the supervisor writes it). `squashMigrations`
+runs before the first whole-branch review when the branch added more than one file under its paths: it restores
+them to the base, runs the command (`{slug}` = the spec's slug), commits, and re-checks; a failing command or
+check resets it.
 
 `checkFinal` is appended to `check` (`check && checkFinal`) only in the final
 phase, after every ticket has merged — the place for gates too slow to repeat on
@@ -200,10 +227,16 @@ preserve that state explicitly rather than deleting around the guard.
 - Builders choose the simplest reversible implementation supported by the spec and existing
   contracts. They request owner input only when no safe reversible path exists; missing tests,
   documentation, assertions, refactors, and ordinary implementation choices are engineering work.
-- A re-review is incremental: it confirms the prior blocking findings are discharged and reads
-  what changed since it last looked. Newly discovered defects keep their actual severity,
-  including critical/high, even in unchanged code. A check failure does not count as an
-  independent review; the first reviewer still examines the complete ticket diff.
+- A re-review reviews the fix, not the branch: it verifies each prior finding against
+  `git diff <priorHead>..<head>` and checks that diff for regressions. It raises nothing new on
+  unchanged code unless critical. A check failure does not count as an independent review; the
+  first reviewer still examines the complete ticket diff.
+- Severity has a rubric: a defect is critical/high only when a user hits it in normal use (or it
+  loses data or opens a security hole), with steps to reproduce. Rare races, clock skew, slow-service
+  corners and hostile clients are at most medium unless the spec requires them, and what a spec's
+  "accepted" / "not designed for" section covers is not a finding. Reviews also report `lean`
+  findings: code whose fix is a deletion or an inlining. A builder may close a finding without code
+  as `accepted risk per spec: "<quote>"` or `fixed by deleting <x>` in its deviations.
 - The builder runs targeted tests while working and the full chain once, at the end. The
   supervisor's run is the authoritative one. The post-merge check is skipped when the ticket
   branched from the current integration head and nothing landed in between, since the gate
@@ -226,8 +259,11 @@ preserve that state explicitly rather than deleting around the guard.
   while a supervisor is still running cannot be lost when that supervisor next saves.
 - Final verification repairs have their own bounded attempt counter, separate from completed
   review rounds. `maxRounds` applies on both start and resume. Final check/fix logs use unique
-  attempt numbers; retrying simplify preserves the earlier attempt logs.
-- A failed or blocked final simplify/fix stops the run and preserves partial work. A successful
+  attempt numbers; a retried condense keeps the earlier attempt logs.
+- A failed, red or growing trim/condense/squash is discarded (reset to the head before it); the run continues.
+- A final review whose blocking count does not decrease for two rounds in a row stops as "not converging"
+  (autopilot publishes instead), on top of the `maxRounds` cap.
+- A failed or blocked final fix stops the run and preserves partial work. A successful
   agent process alone is insufficient: its structured result must also report completion.
 - Before any ticket, a preflight proves the setup: a codex builder in a sandbox runs a probe through
   the exact builder command (commit, bind a local port, write each `writableDirs` entry), verified
@@ -278,7 +314,8 @@ The tests cover advisory and strict ticket review policies, carried-finding reco
 the blocking final gate, genuine owner decisions, retry limits, independent review instructions,
 commit/verification integrity, failed final passes, resume behavior, explicit model plans,
 the sandbox probe and baseline gate, setup failures versus decisions, call retries, interrupt recovery,
-successful completion with both agent adapters, guarded teardown, and autopilot (auto-accept, a Jev stop,
+successful completion with both agent adapters, guarded teardown, the Fallow gate (fake `npx`), size logging,
+trim and condense keep/discard, migration squash, the final convergence stop, and autopilot (auto-accept, a Jev stop,
 the hard-stop backstop, the no-Jev fallback, disputed notes fixed in the loop, backlog filing, flags.md and the
 calibration replay) against a local fake Jev (`DUET_JEV_URL`).
 
