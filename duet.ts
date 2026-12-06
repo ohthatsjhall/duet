@@ -555,10 +555,10 @@ const BUILD_SCHEMA = {
 // Builder-side only. The review rubric can block a missing test but never an over-built one, so without
 // this the only pressure on a builder is to add. Inlined rather than left to the ponytail session hook,
 // which fires in \`claude -p\` but not in \`codex exec\`: alternating builders would alternate styles.
-const ECONOMY = `ECONOMY: before writing code, reuse what this repository already has (a helper, type or pattern a few files over), then the standard library or platform, then an installed dependency; only then write the minimum new code. Add no abstraction, option, file or test suite the ticket does not need. If a skill named \`ponytail\` is available, follow it.`;
+const ECONOMY = `ECONOMY: before writing code, reuse what this repository already has (a helper, type or pattern a few files over), then the standard library or platform, then an installed dependency; only then write the minimum new code. Add no abstraction, option, file or test suite the ticket does not need. Write no code comments unless the repository's instructions ask for them. If a skill named \`ponytail\` is available, follow it.`;
 
 // Reviews that rated rare races critical never converged: each round found a new one in unchanged code, and every fix added code.
-const SEVERITY_LIMITS = `A defect is critical or high only when a user hits it in normal use, or it loses data or opens a security hole; state the steps that reproduce it. Rare timing races, clock skew, slow-service corners and hostile or custom clients are at most medium unless the spec explicitly requires handling them. If the spec has an "accepted" or "not designed for" section, what it covers is not a finding.`;
+const SEVERITY_LIMITS = `A defect is critical or high only when a user hits it in normal use, or it loses data or opens a security hole; state the steps that reproduce it. Rare timing races, clock skew, slow-service corners and hostile or custom clients are at most medium unless the spec explicitly requires handling them. If the spec has an "accepted", "not designed for" or "out of scope" section, what it covers is not a finding. A case the spec does not name is a finding only if you show it breaking: a failing input or the steps a real user takes, not "this could happen if". Where such a case does need a fix, the fix is to reject it in one line, not to handle it.`;
 
 // What the trim and condense passes may never cut.
 const NEVER_CUT = `Only delete, inline or merge code within the branch's own changes. Never change behaviour, what a test asserts, public contracts, validation at trust boundaries, error handling that prevents data loss, or security.`;
@@ -599,7 +599,7 @@ ${JSON.stringify(blockers, null, 2)}
 DO NOT FIX THESE (${notes.length}). They are recorded notes. Touching them rewrites the diff, which gives the next review a new surface to find new defects in, which is what turns one round into four. List them verbatim in \`deviations\` as carried notes and leave the code alone:
 ${JSON.stringify(notes, null, 2)}
 
-For each blocking finding, either fix it or, with concrete evidence it is wrong, say so in \`deviations\` with its id. You may also close one without new code, recorded in \`deviations\` as \`<id>: accepted risk per spec: "<quote>"\` when the spec accepts that risk, or \`<id>: fixed by deleting <x>\` when removing code discharges it. Do not silently ignore a blocking finding. Change as little as the fixes require, and prefer reusing or deleting code over adding it: a small delta is reviewed quickly and merges.`);
+For each blocking finding, either fix it or, with concrete evidence it is wrong, say so in \`deviations\` with its id. You may also close one without new code, recorded in \`deviations\` as \`<id>: accepted risk per spec: "<quote>"\` when the spec accepts that risk, or \`<id>: fixed by deleting <x>\` when removing code discharges it. Do not silently ignore a blocking finding. Change as little as the fixes require, and prefer reusing or deleting code over adding it: a small delta is reviewed quickly and merges. A fix round should not grow the branch: for a case the spec does not name, reject the input in one line rather than handle it, and remove something for whatever you add.`);
   } else if (opts.resumed) {
     parts.push(`SITUATION: a previous builder session on this ticket was interrupted. Inspect \`git status\` and \`git log\` first, keep what is correct, and continue the ticket to completion.`);
   } else {
@@ -683,7 +683,7 @@ function cutPrompt(run: Run, base: string, condense: boolean) {
     : `You are the TRIMMER, not the builder, of branch \`${run.branch}\`. A fix round just went green. Make the branch's own changes, \`git diff ${base}...HEAD\`, smaller.`;
   return `${task} Working directory: its worktree. Spec: ${run.specSnapshot}.
 
-${NEVER_CUT} The branch's net added lines must end smaller; if nothing can go safely, change nothing. Run focused tests, then commit. Do not push. Do not edit the spec or tickets. The supervisor then runs \`${run.check}\` itself and discards your commits unless it is green and the branch is smaller.
+${NEVER_CUT} Aim high: try to delete half of the branch's added lines without turning a test red, then keep whatever of that survives the tests. The branch's net added lines must end smaller; if nothing can go safely, change nothing. Run focused tests, then commit. Do not push. Do not edit the spec or tickets. The supervisor then runs \`${run.check}\` itself and discards your commits unless it is green and the branch is smaller.
 
 ${ECONOMY}
 
